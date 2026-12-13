@@ -107,11 +107,24 @@ jobs:
             };
 
             if (!verdict) {
+              // claude-code-action refuse de tourner si le workflow de la PR diffère de celui de la branche par défaut
+              // (une PR ne peut pas réécrire sa propre revue). Le check reste en échec : relecture humaine, puis merge
+              // par un administrateur (sur un dépôt où le check est exigé, lever la règle le temps du merge).
+              const fichiers = await github.paginate(github.rest.pulls.listFiles, {
+                owner: context.repo.owner, repo: context.repo.repo, pull_number: pr.number, per_page: 100,
+              });
+              const workflowModifie = fichiers.some(f => f.filename === '.github/workflows/claude-review.yml');
+              const raison = workflowModifie
+                ? `Cette PR modifie le workflow de revue (\`.github/workflows/claude-review.yml\`) : par sécurité, ` +
+                  `Claude ne relit qu'avec le workflow de la branche par défaut. **Relecture humaine nécessaire** ; ` +
+                  `la nouvelle version s'appliquera aux PR suivantes, une fois celle-ci mergée.`
+                : `Aucun verdict n'a été produit (étape : ${process.env.ISSUE_REVUE}) : la PR n'est pas relue.`;
               await publier('COMMENT',
-                `❌ **Revue Claude impossible** (étape : ${process.env.ISSUE_REVUE}).\n\n` +
-                `Aucun verdict n'a été produit : la PR n'est pas relue. Voir le journal : ${runUrl}\n\n` +
-                `<sub>Commit ${sha.slice(0, 7)}</sub>`);
-              core.setFailed('Revue Claude impossible : aucun verdict produit.');
+                `❌ **Revue Claude impossible**\n\n${raison}\n\n` +
+                `<sub>Commit ${sha.slice(0, 7)} · [journal](${runUrl})</sub>`);
+              core.setFailed(workflowModifie
+                ? 'Revue Claude impossible : la PR modifie le workflow de revue (relecture humaine).'
+                : 'Revue Claude impossible : aucun verdict produit.');
               return;
             }
 
