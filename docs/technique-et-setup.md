@@ -563,4 +563,17 @@ Swift est un langage à **typage fort** comme PHP 8 avec `declare(strict_types=1
 
 ---
 
+## 7. Mise en page iOS selon la largeur de la fenêtre
+
+Code : `Wanderback/DesignSystem/LayoutStyle.swift` et `Theme.scale` (`Theme.swift`). Tests : `WanderbackTests/LayoutStyleTests.swift`.
+
+- **Style** (`LayoutStyle`, valeur d'environnement) : `compact` sous 560 pt de largeur de fenêtre, `large` au-delà. Posé à la racine par `.windowLayout()`, propre à chaque fenêtre. macOS et tvOS restent en `large`.
+- **Échelle** (`Theme.scale`, lue par `.scaled`) : 0,58 jusqu'à 440 pt, 0,7 dès 744 pt, linéaire entre les deux. Elle vit dans un objet partagé, `LayoutMetrics.shared`, et non dans l'environnement : `.scaled` est une extension de nombre appelée partout sans accès à l'environnement, et l'y faire passer voudrait dire reprendre tous les appels.
+- **Première image** : avant que SwiftUI mesure la fenêtre, le style et l'échelle partent de la largeur de la scène UIKit (`InitialWindowWidth`). Si plusieurs fenêtres de largeurs différentes empêchent de savoir laquelle est la nôtre, le contenu reste masqué jusqu'à la première mesure. Cette première mesure est appliquée sans animation.
+- **Feuilles** : `.sheetLayout(style)` garde le style de la fenêtre qui présente la feuille. La feuille ne mesure pas sa propre largeur, pour rester cohérente avec l'échelle de la fenêtre (les valeurs `compact` sont pensées pour 0,58, pas pour 0,7).
+
+**Limite connue (multi-fenêtres)** : un seul jeu de mesures pour toute l'app. Avec deux fenêtres Wanderback de largeurs différentes sur iPad (Split View, Stage Manager), l'échelle suit la dernière fenêtre mesurée, alors que le style reste celui de chaque fenêtre : l'autre fenêtre peut mélanger un style et une échelle qui ne vont pas ensemble jusqu'à sa prochaine mesure. Acceptable tant que le jeu est pensé mono-fenêtre ; à revoir si le multi-fenêtres devient un vrai usage (échelle passée par l'environnement).
+
+---
+
 *Complément de specs — Wanderback · Version 1.0 · Mars 2026*

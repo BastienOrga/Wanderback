@@ -45,7 +45,7 @@ struct HomeView: View {
         }
         .overlay(alignment: .topTrailing) { supportButton }
         .initialFocus($focusedElement, .play)
-        .supportPresentation(isPresented: $showsSupport)
+        .supportPresentation(isPresented: $showsSupport, layoutStyle: layoutStyle)
         .task {
             #if DEBUG
             // Dev uniquement : masque les photos personnelles de la mosaïque (capture d'écran
@@ -360,12 +360,12 @@ extension HomeView {
 private extension View {
     /// Feuille sur iPhone, iPad et Mac ; plein écran sur Apple TV, où les feuilles n'existent pas.
     @ViewBuilder
-    func supportPresentation(isPresented: Binding<Bool>) -> some View {
+    func supportPresentation(isPresented: Binding<Bool>, layoutStyle: LayoutStyle) -> some View {
         #if os(tvOS)
         self.fullScreenCover(isPresented: isPresented) { SupportView() }
         #else
-        // La feuille est plus étroite que la fenêtre sur iPad : elle mesure sa propre largeur
-        self.sheet(isPresented: isPresented) { SupportView().sheetLayout() }
+        // La feuille garde le style (et l'échelle) de sa fenêtre, même plus étroite qu'elle
+        self.sheet(isPresented: isPresented) { SupportView().sheetLayout(layoutStyle) }
         #endif
     }
 }

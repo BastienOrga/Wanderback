@@ -1,5 +1,8 @@
 import SwiftUI
 import Observation
+#if os(iOS)
+import UIKit
+#endif
 
 // MARK: - Style de mise en page
 
@@ -34,6 +37,37 @@ extension EnvironmentValues {
     @Entry var layoutStyle: LayoutStyle = .large
 }
 
+// MARK: - Largeur de départ
+
+/// Largeur de la fenêtre avant sa première mesure par SwiftUI.
+///
+/// `onGeometryChange` rappelle lors d'un passage de mise en page, sans garantie que ce
+/// soit avant la première image. Pour que cette image ait déjà le bon style et la
+/// bonne échelle, on part de la largeur de la scène de fenêtre UIKit, connue dès sa
+/// connexion.
+enum InitialWindowWidth {
+    /// Largeur de départ d'après les largeurs des scènes connectées, ou `nil` si on ne
+    /// peut pas savoir quelle est la nôtre : aucune scène mesurée, ou plusieurs fenêtres
+    /// de largeurs différentes (iPad, Stage Manager). Fonction pure, testée partout.
+    static func estimate(sceneWidths: [CGFloat]) -> CGFloat? {
+        let widths = sceneWidths.filter { $0 > 0 }
+        guard let first = widths.first else { return nil }
+        // Toutes les scènes ont la même largeur (cas d'un iPhone, d'un iPad plein
+        // écran) : c'est forcément la nôtre.
+        return widths.allSatisfy({ abs($0 - first) < 0.5 }) ? first : nil
+    }
+
+    #if os(iOS)
+    /// Largeur de départ lue dans les scènes UIKit connectées.
+    static func current() -> CGFloat? {
+        let widths = UIApplication.shared.connectedScenes
+            .compactMap { $0 as? UIWindowScene }
+            .map { $0.coordinateSpace.bounds.width }
+        return estimate(sceneWidths: widths)
+    }
+    #endif
+}
+
 // MARK: - Mesures de la fenêtre
 
 /// Mesures de la fenêtre, partagées hors de l'environnement SwiftUI.
@@ -43,9 +77,18 @@ extension EnvironmentValues {
 /// l'objet est `@Observable`, toute vue dont le `body` a lu `.scaled` est recalculée
 /// quand l'échelle change (redimensionnement, Split View, pliage).
 ///
-/// Limite connue : un seul jeu de mesures pour toute l'app. Avec deux fenêtres
-/// Wanderback de largeurs différentes sur iPad, l'échelle suit la dernière mesurée ;
-/// le `LayoutStyle`, lui, reste propre à chaque fenêtre.
+/// Pourquoi pas l'environnement : il faudrait remplacer les quelque 200 appels
+/// `.scaled` (valeurs de design en dur dans toutes les vues, styles de bouton,
+/// modificateurs) par une lecture d'environnement dans chaque vue. Gros chantier, pour
+/// un seul gain : deux fenêtres de largeurs différentes.
+///
+/// Limite connue (multi-fenêtres) : un seul jeu de mesures pour toute l'app. Avec deux
+/// fenêtres Wanderback de largeurs différentes sur iPad (Split View, Stage Manager),
+/// l'échelle suit la dernière fenêtre mesurée, alors que le `LayoutStyle` reste propre
+/// à chaque fenêtre : l'autre fenêtre peut avoir un style compact avec une échelle
+/// d'iPad, ou l'inverse, jusqu'à sa prochaine mesure. Les feuilles, elles, ne mesurent
+/// rien : elles gardent le style et l'échelle de leur fenêtre (`sheetLayout`).
+/// Voir docs/technique-et-setup.md, § 7.
 @Observable
 final class LayoutMetrics {
     static let shared = LayoutMetrics()
@@ -53,16 +96,14 @@ final class LayoutMetrics {
     /// Facteur d'échelle courant (voir `Theme.scale`).
     private(set) var scale: CGFloat
 
-    /// Largeur mesurée de la fenêtre, en points (0 tant qu'aucune mesure n'est arrivée).
-    @ObservationIgnored private(set) var windowWidth: CGFloat = 0
-
-    init() {
+    /// Sur iOS, `initialWindowWidth` donne l'échelle de la première image ; par défaut,
+    /// la largeur de départ de la scène (`InitialWindowWidth`), sinon valeur téléphone.
+    init(initialWindowWidth: CGFloat? = nil) {
         #if os(macOS)
         scale = 0.62
         #elseif os(iOS)
-        // Avant la première mesure : valeur téléphone. La mesure arrive au premier
-        // passage de mise en page, avant l'affichage.
-        scale = Theme.scale(forWindowWidth: 0)
+        let width = initialWindowWidth ?? InitialWindowWidth.current() ?? 0
+        scale = Theme.scale(forWindowWidth: width)
         #else
         scale = 1.0
         #endif
@@ -70,7 +111,6 @@ final class LayoutMetrics {
 
     /// Appelé par la racine à chaque changement de largeur de la fenêtre (iOS).
     func update(windowWidth width: CGFloat) {
-        windowWidth = width
         #if os(iOS)
         let newScale = Theme.scale(forWindowWidth: width)
         // N'invalide les vues que si l'échelle change vraiment (toutes les largeurs
@@ -86,37 +126,60 @@ extension View {
     /// À la racine de la fenêtre : mesure sa largeur, met à jour `LayoutMetrics` et
     /// pose le `LayoutStyle` dans l'environnement. Sans effet hors iOS.
     func windowLayout() -> some View {
-        modifier(WindowLayoutModifier(updatesSharedMetrics: true))
+        modifier(WindowLayoutModifier())
     }
 
-    /// Dans une feuille, plus étroite que la fenêtre qui la présente (iPad, écran
-    /// ouvert) : pose le `LayoutStyle` de la feuille elle-même. Sans effet hors iOS.
-    func sheetLayout() -> some View {
-        modifier(WindowLayoutModifier(updatesSharedMetrics: false))
+    /// Contenu d'une feuille : garde le style de la fenêtre qui la présente, passé
+    /// explicitement.
+    ///
+    /// La feuille ne mesure pas sa propre largeur : l'échelle (`LayoutMetrics`) est
+    /// celle de la fenêtre, et les valeurs `compact` sont pensées pour l'échelle
+    /// téléphone (0,58). Une feuille d'iPad de moins de 560 pt en `compact` avec
+    /// l'échelle 0,7 donnerait un mélange jamais dessiné. Rendu identique à celui
+    /// d'avant la mise en page par largeur (feuille d'iPad en style iPad).
+    func sheetLayout(_ windowStyle: LayoutStyle) -> some View {
+        environment(\.layoutStyle, windowStyle)
     }
 }
 
 private struct WindowLayoutModifier: ViewModifier {
-    let updatesSharedMetrics: Bool
-
     #if os(iOS)
-    @State private var style: LayoutStyle?
-    @Environment(\.layoutStyle) private var inheritedStyle
+    /// Style issu de la dernière mesure ; `nil` tant que `onGeometryChange` n'a pas
+    /// encore rappelé.
+    @State private var measuredStyle: LayoutStyle?
 
     func body(content: Content) -> some View {
+        // Avant la première mesure : style déduit de la largeur de la scène, la même
+        // que celle qui a fixé l'échelle de départ de `LayoutMetrics`. Si cette largeur
+        // est inconnue (plusieurs fenêtres de largeurs différentes), le contenu reste
+        // masqué jusqu'à la mesure plutôt que d'afficher un style faux.
+        let initialStyle = measuredStyle == nil
+            ? InitialWindowWidth.current().map(LayoutStyle.forWidth)
+            : nil
+        let style = measuredStyle ?? initialStyle
+
         content
-            // Avant la première mesure, on garde le style hérité (ou `large`)
-            .environment(\.layoutStyle, style ?? inheritedStyle)
+            .environment(\.layoutStyle, style ?? .large)
+            .opacity(style == nil ? 0 : 1)
             .onGeometryChange(for: CGFloat.self) { proxy in
                 // Largeur totale, marges de sécurité latérales comprises : c'est la
                 // fenêtre qu'on classe, pas la zone sûre.
                 proxy.size.width + proxy.safeAreaInsets.leading + proxy.safeAreaInsets.trailing
             } action: { width in
-                if updatesSharedMetrics {
+                let apply = {
                     LayoutMetrics.shared.update(windowWidth: width)
+                    let newStyle = LayoutStyle.forWidth(width)
+                    if newStyle != measuredStyle { measuredStyle = newStyle }
                 }
-                let newStyle = LayoutStyle.forWidth(width)
-                if newStyle != style { style = newStyle }
+                if measuredStyle == nil {
+                    // Première mesure : simple correction de l'état de départ, sans
+                    // animation (pas de bascule visible au lancement).
+                    var transaction = Transaction()
+                    transaction.disablesAnimations = true
+                    withTransaction(transaction, apply)
+                } else {
+                    apply()
+                }
             }
     }
     #else
