@@ -6,6 +6,7 @@ struct WanderbackApp: App {
     #if os(iOS)
     @UIApplicationDelegateAdaptor(OrientationLockDelegate.self) private var orientationLock
     #endif
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some Scene {
         WindowGroup {
@@ -15,6 +16,10 @@ struct WanderbackApp: App {
                 .task { await TipStore.shared.start() }
                 // iOS : style de mise en page et échelle d'après la largeur de la fenêtre
                 .windowLayout()
+                // Nouvel essai si la boutique était injoignable (sans effet si déjà chargée)
+                .onChange(of: scenePhase) { _, phase in
+                    if phase == .active { Task { await TipStore.shared.loadProducts() } }
+                }
                 #if os(macOS)
                 .frame(minWidth: 1024, minHeight: 640)
                 #endif

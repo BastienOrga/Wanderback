@@ -24,9 +24,22 @@ final class FakeTipBackend: TipStoreBackend {
         return try productsResult.get()
     }
 
+    /// Si vrai, `purchase` reste suspendu jusqu'à `releasePurchase()` (achat en cours).
+    var holdsPurchase = false
+    private var heldPurchase: CheckedContinuation<Void, Never>?
+    var isHoldingPurchase: Bool { heldPurchase != nil }
+
     func purchase(productID: String) async throws -> TipPurchaseOutcome {
         purchasedIDs.append(productID)
+        if holdsPurchase {
+            await withCheckedContinuation { heldPurchase = $0 }
+        }
         return try purchaseResult.get()
+    }
+
+    func releasePurchase() {
+        heldPurchase?.resume()
+        heldPurchase = nil
     }
 
     func completedTransactions() -> AsyncStream<String> { updates }
@@ -210,5 +223,113 @@ struct TipStorePurchaseTests {
             try await Task.sleep(for: .milliseconds(10))
         }
         #expect(store.purchaseState == .thanks)
+    }
+}
+
+// MARK: - Corrections de la revue de la PR #45 (issue #47)
+
+@Suite("TipStore — achat non vérifié")
+struct TipStoreUnverifiedTests {
+    @Test func achatNonVerifieNestPasPresenteCommeUnEchec() async {
+        let backend = FakeTipBackend()
+        backend.productsResult = .success(allProducts)
+        backend.purchaseResult = .success(.unverified)
+        let store = TipStore(backend: backend)
+        await store.loadProducts()
+
+        await store.purchase(store.products[0])
+
+        #expect(store.purchaseState == .verifying)
+        #expect(!store.isPurchasing)
+    }
+}
+
+@Suite("TipStore — transactions de fond")
+struct TipStoreBackgroundTransactionTests {
+    @Test func transactionDeFondNeSortPasDunAchatEnCours() async throws {
+        let backend = FakeTipBackend()
+        backend.productsResult = .success(allProducts)
+        backend.holdsPurchase = true
+        let store = TipStore(backend: backend)
+        await store.loadProducts()
+
+        let achat = Task { await store.purchase(store.products[1]) }
+        for _ in 0..<100 where !backend.isHoldingPurchase {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        #expect(store.isPurchasing)
+
+        // Transaction de fond (autre appareil, Ask to Buy…) pendant l'achat
+        store.handleBackgroundTransaction(productID: TipProductID.small.rawValue)
+        #expect(store.purchaseState == .purchasing(productID: TipProductID.medium.rawValue))
+
+        // Un second achat reste refusé tant que le premier n'est pas terminé
+        await store.purchase(store.products[0])
+        #expect(backend.purchasedIDs == [TipProductID.medium.rawValue])
+
+        backend.releasePurchase()
+        await achat.value
+        #expect(store.purchaseState == .thanks)
+    }
+
+    @Test func remerciementDeFondPurgeALaReouvertureDeLEcran() {
+        let store = TipStore(backend: FakeTipBackend())
+
+        // Transaction non finalisée rattrapée au lancement, écran Soutien fermé
+        store.handleBackgroundTransaction(productID: TipProductID.small.rawValue)
+        #expect(store.purchaseState == .thanks)
+
+        store.prepareForDisplay()
+        #expect(store.purchaseState == .idle)
+    }
+
+    @Test func ouvertureDeLEcranGardeUnAchatEnAttente() async {
+        let backend = FakeTipBackend()
+        backend.productsResult = .success(allProducts)
+        backend.purchaseResult = .success(.pending)
+        let store = TipStore(backend: backend)
+        await store.loadProducts()
+        await store.purchase(store.products[0])
+
+        store.prepareForDisplay()
+
+        #expect(store.purchaseState == .pending)
+    }
+}
+
+@Suite("TipStore — nouvel essai du chargement")
+struct TipStoreRetryTests {
+    @Test func nouvelEssaiAutomatiqueApresUnEchecReseau() async throws {
+        let backend = FakeTipBackend()
+        backend.productsResult = .failure(URLError(.notConnectedToInternet))
+        let store = TipStore(backend: backend, retryDelays: [.milliseconds(20)])
+
+        await store.loadProducts()
+        #expect(store.loadState == .unavailable)
+
+        // Le réseau revient en cours de session : sans relancer l'app ni rouvrir l'accueil
+        backend.productsResult = .success(allProducts)
+        for _ in 0..<200 where !store.isAvailable {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        #expect(store.isAvailable)
+        #expect(backend.loadCallCount == 2)
+    }
+
+    @Test func nouveauxEssaisLimitesAuxDelaisPrevus() async throws {
+        let backend = FakeTipBackend()
+        backend.productsResult = .failure(URLError(.timedOut))
+        let store = TipStore(backend: backend, retryDelays: [.milliseconds(5), .milliseconds(5)])
+
+        await store.loadProducts()
+        for _ in 0..<100 where backend.loadCallCount < 3 {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        try await Task.sleep(for: .milliseconds(100))
+
+        // Un appel initial + deux nouveaux essais, puis plus rien
+        #expect(backend.loadCallCount == 3)
+        #expect(store.loadState == .unavailable)
     }
 }

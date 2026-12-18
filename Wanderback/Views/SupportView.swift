@@ -34,9 +34,9 @@ struct SupportView: View {
         .animation(Theme.focusAnimation, value: tipStore.purchaseState)
         .task { await tipStore.loadProducts() }
         .onAppear {
-            // Une erreur d'une visite précédente n'a plus lieu d'être affichée ;
-            // un remerciement (Ask to Buy validé entre-temps), si.
-            if case .failed = tipStore.purchaseState { tipStore.dismissMessage() }
+            // Remerciement, erreur ou vérification d'une visite précédente (ou d'une
+            // transaction de fond reçue écran fermé) : plus rien à afficher.
+            tipStore.prepareForDisplay()
         }
     }
 
@@ -81,10 +81,16 @@ struct SupportView: View {
                 .tint(Theme.textSecondary)
                 .padding(40.scaled)
         case .unavailable:
-            Text("Les dons ne sont pas disponibles pour le moment.")
-                .font(.system(size: 24.scaled))
-                .foregroundStyle(Theme.textTertiary)
-                .multilineTextAlignment(.center)
+            VStack(spacing: 24.scaled) {
+                Text("Les dons ne sont pas disponibles pour le moment.")
+                    .font(.system(size: 24.scaled))
+                    .foregroundStyle(Theme.textTertiary)
+                    .multilineTextAlignment(.center)
+                Button("Réessayer") {
+                    Task { await tipStore.loadProducts() }
+                }
+                .buttonStyle(SecondaryPillButtonStyle(horizontalPadding: 40, verticalPadding: 14, fontSize: 22))
+            }
         case .loaded(let products):
             VStack(spacing: 18.scaled) {
                 ForEach(products) { product in
@@ -122,6 +128,17 @@ struct SupportView: View {
                 color: Theme.amber,
                 title: "Achat en attente",
                 detail: "Il sera finalisé dès qu'il aura été approuvé."
+            )
+        case .verifying:
+            // Peut-être débité : ni « échec » ni invitation à recommencer.
+            statusBanner(
+                icon: "checkmark.shield",
+                color: Theme.amber,
+                title: "Achat en cours de vérification",
+                detail: """
+                L'App Store n'a pas encore pu confirmer cet achat. Inutile de recommencer : \
+                s'il a été débité, il figure dans l'historique d'achats de votre compte Apple.
+                """
             )
         case .failed(let message):
             statusBanner(

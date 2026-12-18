@@ -45,10 +45,15 @@ enum TipPurchaseOutcome: Equatable, Sendable {
     case userCancelled
     /// Achat en attente d'une validation extérieure (Ask to Buy, contrôle parental, SCA…).
     case pending
+    /// L'App Store a renvoyé une transaction dont la signature n'a pas pu être vérifiée :
+    /// l'utilisateur a peut-être été débité, ce n'est donc pas présenté comme un échec.
+    case unverified
 }
 
 enum TipStoreError: Error, Equatable {
     case productNotFound
+    /// Plus levée par `StoreKitTipBackend` (une transaction non vérifiée renvoie
+    /// `TipPurchaseOutcome.unverified`) ; traitée comme un échec ordinaire si un backend la lève.
     case failedVerification
 }
 
@@ -81,8 +86,16 @@ final class TipStore {
         case purchasing(productID: String)
         case thanks
         case pending
+        /// Transaction reçue mais non vérifiée : peut-être payée, à ne pas présenter
+        /// comme un échec ni inviter à recommencer.
+        case verifying
         case failed(message: String)
     }
+
+    /// Délais des nouveaux essais automatiques après un échec du chargement des produits
+    /// (réseau coupé au lancement…). Au-delà, un nouvel essai a lieu au retour au premier
+    /// plan, à l'ouverture de l'accueil ou de l'écran Soutien.
+    static let defaultRetryDelays: [Duration] = [.seconds(10), .seconds(30), .seconds(60), .seconds(120), .seconds(300)]
 
     /// Instance de l'app, branchée sur StoreKit.
     static let shared = TipStore(backend: StoreKitTipBackend())
@@ -92,9 +105,14 @@ final class TipStore {
 
     private let backend: TipStoreBackend
     private var updatesTask: Task<Void, Never>?
+    private let retryDelays: [Duration]
+    private var retryTask: Task<Void, Never>?
+    /// Nombre de nouveaux essais automatiques déjà programmés depuis le dernier appel explicite.
+    private var retryCount = 0
 
-    init(backend: TipStoreBackend) {
+    init(backend: TipStoreBackend, retryDelays: [Duration] = TipStore.defaultRetryDelays) {
         self.backend = backend
+        self.retryDelays = retryDelays
     }
 
     /// Produits disponibles, du moins cher au plus cher (vide si rien n'est chargé).
@@ -119,18 +137,45 @@ final class TipStore {
         guard updatesTask == nil else { return }
         let stream = backend.completedTransactions()
         updatesTask = Task { [weak self] in
-            for await _ in stream {
-                self?.purchaseState = .thanks
+            for await productID in stream {
+                self?.handleBackgroundTransaction(productID: productID)
             }
         }
     }
 
+    /// Transaction terminée hors du parcours d'achat direct (Ask to Buy validé, achat resté
+    /// non finalisé au lancement, autre appareil).
+    func handleBackgroundTransaction(productID: String) {
+        // Un achat est en cours : son propre résultat fera foi. Passer à `.thanks` ici
+        // réactiverait les boutons en plein achat et permettrait un second achat.
+        guard !isPurchasing else { return }
+        purchaseState = .thanks
+    }
+
+    /// À appeler à l'ouverture de l'écran Soutien : un remerciement ou une erreur d'une
+    /// visite précédente (ou d'une transaction de fond reçue écran fermé) n'a plus lieu
+    /// d'être affiché. Un achat en cours ou en attente d'approbation reste affiché.
+    func prepareForDisplay() {
+        switch purchaseState {
+        case .thanks, .failed, .verifying: purchaseState = .idle
+        case .idle, .purchasing, .pending: break
+        }
+    }
+
     /// Charge les produits ; sans effet s'ils sont déjà chargés ou en cours de chargement.
+    /// En cas d'échec, de nouveaux essais automatiques sont programmés (`retryDelays`).
     func loadProducts() async {
+        retryCount = 0
+        await load()
+    }
+
+    private func load() async {
         switch loadState {
         case .loading, .loaded: return
         case .idle, .unavailable: break
         }
+        retryTask?.cancel()
+        retryTask = nil
         loadState = .loading
         do {
             let ids = TipProductID.allCases.map(\.rawValue)
@@ -140,6 +185,22 @@ final class TipStore {
             loadState = products.isEmpty ? .unavailable : .loaded(products)
         } catch {
             loadState = .unavailable
+            scheduleRetry()
+        }
+    }
+
+    /// Programme un nouvel essai après un échec du chargement (boutique injoignable), pour
+    /// que le bouton « Soutenir » réapparaisse en cours de session sans relancer l'app.
+    private func scheduleRetry() {
+        guard retryCount < retryDelays.count else { return }
+        let delay = retryDelays[retryCount]
+        retryCount += 1
+        retryTask = Task { [weak self] in
+            try? await Task.sleep(for: delay)
+            guard !Task.isCancelled, let self else { return }
+            // Ne pas annuler la tâche en cours depuis `load()` : le chargement s'y exécute.
+            self.retryTask = nil
+            await self.load()
         }
     }
 
@@ -151,6 +212,7 @@ final class TipStore {
             case .success: purchaseState = .thanks
             case .userCancelled: purchaseState = .idle
             case .pending: purchaseState = .pending
+            case .unverified: purchaseState = .verifying
             }
         } catch {
             purchaseState = .failed(message: Self.message(for: error))
@@ -207,7 +269,8 @@ final class StoreKitTipBackend: TipStoreBackend {
             // vérification échoue, sinon elle reviendrait indéfiniment dans `Transaction.updates`.
             let transaction = Self.transaction(from: verification)
             await transaction.finish()
-            guard case .verified = verification else { throw TipStoreError.failedVerification }
+            // Non vérifiée ne veut pas dire non payée : pas d'erreur « achat non abouti ».
+            guard case .verified = verification else { return .unverified }
             return .success
         case .userCancelled:
             return .userCancelled
